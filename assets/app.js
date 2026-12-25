@@ -1,6 +1,6 @@
 /* 呼宅旅行 — 外殼程式（行程內容不在這個 repo）
    門禁：Google 身分憑證 → signInWithIdToken → ht_role() 查成員名單；RLS：管理者看全部，家人只看「家庭可看」
-   路由：#/ 首頁｜#/map 足跡｜#/t/<id>/<頁>?q= 簡報｜#/search?q=｜#/admin（管理者） */
+   路由：#/ 首頁｜#/map 足跡｜#/t/<id>/<分頁>?q= 攻略｜#/search?q=｜#/admin（管理者） */
 (function () {
 'use strict';
 const SB_URL = 'https://cowljafosekwvxithwjd.supabase.co';
@@ -8,17 +8,17 @@ const SB_KEY = 'sb_publishable_YP57cbbDJSP7-PvBgtKivA_25uDcp5n';  // 公開金�
 const GOOGLE_CLIENT_ID = '383996846126-nnif0oek12u5iat0j61tst9hfsulv2t4.apps.googleusercontent.com';
 const DEV = window.HT_DEV || null;  // 本機預覽：直接吃內容檔，不連資料庫
 const sb = DEV ? null : supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'huzhai-travel-auth' } });
-const { esc, tag, render, cover, plain } = window.HT;
+const { esc, rich, tag, render, cover, plain } = window.HT;
 const $ = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => [...(r || document).querySelectorAll(s)];
 const app = $('#app');
 const REGION = { domestic: '國內', overseas: '國外' }, STATUS = { plan: '規劃版', done: '已完成' };
-const S = { role: null, email: '', trips: [], f: { year: '', region: '', stay: '' }, maps: [], notes: false };
+const S = { role: null, email: '', trips: [], f: { year: '', region: '', stay: '' }, maps: [], cur: '' };
 const isOwner = () => S.role === 'owner';
 const days = (t) => Math.round((Date.parse(t.end_date) - Date.parse(t.start_date)) / 864e5) + 1;
 const dateText = (t) => t.start_date.replace(/-/g, '/') + (t.end_date !== t.start_date ? '–' + t.end_date.slice(5).replace('-', '/') : '');
 const slidesOf = (t) => (t.deck && t.deck.slides) || [];
-const minutes = (t) => Math.round(slidesOf(t).reduce((n, s) => n + (s.min || 1), 0));
+const minutes = (t) => Math.max(1, Math.round(slidesOf(t).reduce((n, s) => n + plain([s.title, s.lede, s.blocks]).length, 0) / 500));  // 中文閱讀每分鐘約 500 字
 
 /* ── 搜尋工具 ── */
 const terms = (q) => (q || '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
@@ -51,7 +51,7 @@ async function loadAll() {
 function gate(msg, canLogin = true) {
   $('#top').hidden = true;
   app.innerHTML = `<div class="gate"><div class="gate-art">${cover('generic', '呼宅旅行')}</div><div class="gate-body"><h1>呼宅旅行</h1>
-    <p>我們家每一趟旅行，一趟一份簡報：去了哪、吃了什麼、下次怎麼做。</p>
+    <p>我們家每一趟旅行，一趟一份攻略：路線、景點、餐廳，全部收在一起。</p>
     <p class="muted" role="status">${msg || '請用 Google 帳號登入。管理者加入名單的帳號才看得到。'}</p>
     ${canLogin ? '<div id="g-box"><span class="muted small">正在載入 Google 登入按鈕…</span></div><p id="g-err" class="err small" role="alert"></p>' : '<button id="g-out" class="ghost" type="button">換一個帳號</button>'}</div></div>`;
   if (canLogin) initGoogle(); else $('#g-out').onclick = signOut;
@@ -104,7 +104,8 @@ function parse() {
 }
 const swap = (h) => { history.replaceState(null, '', h); route(); };
 function route() {
-  const { p, q } = parse();
+  const { p, q } = parse(), was = S.cur; S.cur = p[0] === 't' ? p[1] : '';
+  document.body.classList.toggle('on-trip', !!S.cur);
   S.maps.forEach((m) => m.remove()); S.maps = [];
   $$('nav a').forEach((a) => { const on = a.dataset.nav === (p[0] || ''); a.classList.toggle('on', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
   if (document.activeElement !== $('#q')) $('#q').value = q;
@@ -113,7 +114,7 @@ function route() {
   if (p[0] === 'map') return mapPage();
   if (p[0] === 'search') return search(q);
   if (p[0] === 'admin' && isOwner()) return admin();
-  if (p[0] === 't') { const t = S.trips.find((x) => x.id === p[1]); if (t) return trip(t, parseInt(p[2], 10) || 1, q); }
+  if (p[0] === 't') { const t = S.trips.find((x) => x.id === p[1]); if (t) return trip(t, parseInt(p[2], 10) || 1, q, was === t.id); }
   app.innerHTML = '<p class="empty">找不到這一頁，或你沒有權限看。<a href="#/">回首頁</a></p>';
 }
 
@@ -121,13 +122,13 @@ function route() {
 function tripCard(t) {
   return `<a class="trip" href="#/t/${esc(t.id)}/1">${cover(t.cover, t.title)}<div class="trip-b">
     <p class="meta">${esc(dateText(t))}・${days(t)} 天</p><h3>${esc(t.title)}</h3><p>${esc(t.summary)}</p>
-    <p class="chips"><span class="chip">${REGION[t.region]}</span><span class="chip">${t.overnight ? '過夜' : '一日'}</span><span class="chip ${t.status === 'done' ? 'g' : 'a'}">${STATUS[t.status]}</span>${isOwner() && t.audience === 'owner' ? '<span class="chip c">只有我看得到</span>' : ''}<span class="chip">${slidesOf(t).length} 頁・約 ${minutes(t)} 分鐘</span></p></div></a>`;
+    <p class="chips"><span class="chip">${REGION[t.region]}</span><span class="chip">${t.overnight ? '過夜' : '一日'}</span><span class="chip ${t.status === 'done' ? 'g' : 'a'}">${STATUS[t.status]}</span>${isOwner() && t.audience === 'owner' ? '<span class="chip c">只有我看得到</span>' : ''}<span class="chip">約 ${minutes(t)} 分鐘讀完</span></p></div></a>`;
 }
 function home() {
   const years = [...new Set(S.trips.map((t) => t.start_date.slice(0, 4)))].sort().reverse();
   const places = new Set(S.trips.flatMap((t) => (t.points || []).map((p) => p.name))).size;
   app.innerHTML = `<section class="hero"><h1>我們家去過的地方，下次出門先翻這裡</h1>
-      <p class="lead">${S.trips.length} 趟旅行、${places} 個地點。每趟一份 15 分鐘簡報，先看結論，再看路線和踩過的雷。</p></section>
+      <p class="lead">${S.trips.length} 趟旅行、${places} 個地點。每趟一份 15 分鐘讀完的攻略：每日行程、地圖、餐廳和要注意的事。</p></section>
     <div class="filters" role="group" aria-label="篩選行程">
       <label>年份<select id="f-year"><option value="">全部</option>${years.map((y) => `<option>${y}</option>`).join('')}</select></label>
       <label>地區<select id="f-region"><option value="">全部</option><option value="domestic">國內</option><option value="overseas">國外</option></select></label>
@@ -160,11 +161,11 @@ function footprint(id) {
   const ts = S.trips.filter((t) => t.center); if (!ts.length) { $('#' + id).outerHTML = '<p class="empty">還沒有地點。</p>'; return; }
   const m = newMap(id);
   ts.forEach((t, i) => L.marker(t.center, { title: t.title, icon: L.divIcon({ className: 'pin big', html: `<span style="background:${COLORS[i % 6]}">${esc(t.place.slice(0, 4))}</span>`, iconSize: [64, 30], iconAnchor: [32, 15] }) }).addTo(m)
-    .bindPopup(`<b>${esc(t.title)}</b><br>${esc(dateText(t))}<br><a href="#/t/${esc(t.id)}/1">看簡報</a>`));
+    .bindPopup(`<b>${esc(t.title)}</b><br>${esc(dateText(t))}<br><a href="#/t/${esc(t.id)}/1">看攻略</a>`));
   if (ts.length > 1) m.fitBounds(ts.map((t) => t.center), { padding: [50, 50], maxZoom: 9 }); else m.setView(ts[0].center, 10);
 }
 function mapPage() {
-  app.innerHTML = `<h1>足跡地圖</h1><p class="lead">點地名看那一趟的簡報。</p><div class="map full" id="foot"></div>`;
+  app.innerHTML = `<h1>足跡地圖</h1><p class="lead">點地名看那一趟的攻略。</p><div class="map full" id="foot"></div>`;
   footprint('foot'); window.scrollTo(0, 0);
 }
 function dayMap(t, spec) {
@@ -172,72 +173,56 @@ function dayMap(t, spec) {
   const m = newMap(spec.id), layer = L.layerGroup().addTo(m), chips = $(`#${spec.id}-chips`), list = $(`#${spec.id}-list`);
   const draw = (d) => {
     layer.clearLayers();
-    const use = d ? pts.filter((p) => p.day === d) : pts, color = (x) => COLORS[(x - 1) % 6];
+    const use = pts.filter((p) => !p.alt && (!d || p.day === d)), alt = pts.filter((p) => p.alt && (!d || p.day === d)), color = (x) => COLORS[(x - 1) % 6];
     const bounds = [];
     for (const dd of d ? [d] : ds) {
-      const own = pts.filter((p) => p.day === dd), tr = (t.tracks || []).filter((x) => x.day === dd);
+      const own = pts.filter((p) => p.day === dd && !p.alt), tr = (t.tracks || []).filter((x) => x.day === dd);
       if (tr.length) tr.forEach((x) => { L.polyline(x.line, { color: color(dd), weight: 4, opacity: .8 }).addTo(layer); });
       else if (own.length > 1) L.polyline(own.map((p) => [p.lat, p.lng]), { color: color(dd), weight: 3, dashArray: '6 8', opacity: .8 }).addTo(layer);
       own.forEach((p, i) => pin(p, d || ds.length < 2 ? i + 1 : dd, color(dd)).addTo(layer));
     }
-    const near = use.filter((p) => !p.far); (near.length ? near : use).forEach((p) => bounds.push([p.lat, p.lng]));
+    alt.forEach((p) => pin(p, '備', '#6b7b80').addTo(layer));
+    const near = use.filter((p) => !p.far); [...(near.length ? near : use), ...alt].forEach((p) => bounds.push([p.lat, p.lng]));
     if (bounds.length) m.fitBounds(bounds, { padding: [34, 34], maxZoom: 16 });
     $$('button', chips).forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.d === (d || 0))));
-    list.innerHTML = (d || ds.length < 2) ? `<ol>${use.map((p) => `<li><a href="${esc(gmap(p))}" target="_blank" rel="noopener">${esc(p.name)}</a>${tag(p.tag)}</li>`).join('')}</ol>${use.length > 1 ? `<p><a class="btn" href="${esc(gdir(use, t.travelmode || (t.region === 'overseas' ? 'transit' : 'driving')))}" target="_blank" rel="noopener">在 Google 地圖看${ds.length > 1 ? '這一天的' : ''}路線</a></p>` : ''}` : '<p class="muted small">選一天，看當天的順序和導航連結。</p>';
+    list.innerHTML = (d || ds.length < 2) ? `<ol>${use.map((p) => `<li><a href="${esc(gmap(p))}" target="_blank" rel="noopener">${esc(p.name)}</a>${tag(p.tag)}</li>`).join('')}</ol>${alt.length ? `<p class="small muted">備案餐廳</p><ul>${alt.map((p) => `<li><a href="${esc(gmap(p))}" target="_blank" rel="noopener">${esc(p.name)}</a></li>`).join('')}</ul>` : ''}${use.length > 1 ? `<p><a class="btn" href="${esc(gdir(use, t.travelmode || (t.region === 'overseas' ? 'transit' : 'driving')))}" target="_blank" rel="noopener">在 Google 地圖看${ds.length > 1 ? '這一天的' : ''}路線</a></p>` : ''}` : '<p class="muted small">選一天，看當天的順序和導航連結。</p>';
   };
   if (ds.length > 1) { chips.innerHTML = [0, ...ds].map((d) => `<button type="button" data-d="${d}">${d ? 'Day ' + d : '全部'}</button>`).join(''); $$('button', chips).forEach((b) => (b.onclick = () => draw(+b.dataset.d))); }
   draw(spec.day || (ds.length > 1 ? 0 : ds[0]));
 }
 
-/* ── 簡報 ── */
-function trip(t, n, q) {
+/* ── 攻略：分頁籤的長頁 ── */
+function trip(t, n, q, stay) {
   const sl = slidesOf(t), k = Math.min(Math.max(1, n), sl.length || 1), s = sl[k - 1];
-  if (!s) { app.innerHTML = `<h1>${esc(t.title)}</h1><p class="empty">這趟還沒有簡報內容。</p>`; return; }
-  const url = (i) => `#/t/${t.id}/${i}`, ctx = { maps: [] }, ts = terms(q);
-  document.title = `${s.title}｜${t.title}`;
-  const body = s.blocks.map((b) => render(b, ctx)).join('');
-  const first = k === 1;
-  app.innerHTML = `<div class="deck" id="deck"><div class="deck-bar"><a href="#/" class="back">← 所有行程</a><b>${esc(t.title)}</b>
-      <label class="toc">跳到<select id="toc">${sl.map((x, i) => `<option value="${i + 1}"${i + 1 === k ? ' selected' : ''}>${i + 1}. ${esc(x.title)}</option>`).join('')}</select></label>
-      <button type="button" class="ghost small" id="b-note" aria-pressed="${S.notes}">講稿</button><button type="button" class="ghost small" id="b-full">全螢幕</button></div>
-    <article class="slide${first ? ' first' : ''}" id="slide" tabindex="-1">${first ? cover(t.cover, t.title) : ''}
-      <header><p class="eyebrow">${esc(s.sec || '')}</p>${first ? `<h1>${esc(s.title)}</h1><p class="meta">${esc(t.title)}｜${esc(dateText(t))}｜${days(t)} 天｜${STATUS[t.status]}</p>` : `<h2>${esc(s.title)}</h2>`}</header>
-      <div class="slide-body">${body}</div></article>
-    ${s.note ? `<aside class="note" id="note"${S.notes ? '' : ' hidden'}><b>講稿（約 ${s.min || 1} 分鐘）</b><p>${esc(s.note)}</p></aside>` : ''}
-    <div class="deck-nav"><button type="button" id="prev"${k === 1 ? ' disabled' : ''}>上一頁</button><div class="prog" role="progressbar" aria-valuemin="1" aria-valuemax="${sl.length}" aria-valuenow="${k}" aria-label="簡報進度"><i style="width:${k / sl.length * 100}%"></i></div><span class="count">${k} / ${sl.length}</span><button type="button" id="next"${k === sl.length ? ' disabled' : ''}>下一頁</button></div></div>`;
-  const turn = (i) => { if (i < 1 || i > sl.length) return; const fs = document.fullscreenElement; history.replaceState(null, '', url(i)); if (fs) S.keepFull = true; route(); };
-  S.turn = (d) => turn(k + d);
-  $('#prev').onclick = () => turn(k - 1); $('#next').onclick = () => turn(k + 1); $('#toc').onchange = (e) => turn(+e.target.value);
-  $('#b-note').onclick = () => { S.notes = !S.notes; const x = $('#note'); if (x) x.hidden = !S.notes; $('#b-note').setAttribute('aria-pressed', String(S.notes)); };
-  $('#b-full').onclick = () => { if (document.fullscreenElement) document.exitFullscreen(); else if (app.requestFullscreen) app.requestFullscreen(); };
-  let sx = null, sy = 0; const el = $('#slide');
-  el.addEventListener('touchstart', (e) => { sx = e.target.closest('.map,.table-wrap') || e.touches.length > 1 ? null : e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
-  el.addEventListener('touchend', (e) => { if (sx == null) return; const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy; sx = null; if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy)) turn(k + (dx < 0 ? 1 : -1)); });
+  if (!s) { app.innerHTML = `<h1>${esc(t.title)}</h1><p class="empty">這趟還沒有內容。</p>`; return; }
+  const url = (i) => `#/t/${t.id}/${i}`, ctx = { maps: [], url }, ts = terms(q);
+  document.title = `${t.title}｜${s.tab || s.title}`;
+  app.innerHTML = `<div class="ghead"><div class="ghead-t"><a href="#/" class="back">← 所有行程</a><p class="ghead-n">${esc(t.title)}</p>
+      <p>${esc(dateText(t))}｜${days(t)} 天｜${esc(t.place)}｜${STATUS[t.status]}</p><p class="ghead-s">${esc(t.summary)}</p></div>${cover(t.cover, t.title)}</div>
+    <nav class="tabs" id="tabs" aria-label="攻略分頁">${sl.map((x, i) => `<a class="tab" href="${url(i + 1)}"${i + 1 === k ? ' aria-current="page"' : ''}>${esc(x.tab || x.title)}${x.sub ? `<small>${esc(x.sub)}</small>` : ''}</a>`).join('')}</nav>
+    <article class="page" id="page"><header>${s.over ? `<p class="eyebrow">${esc(s.over)}</p>` : ''}<h1>${esc(s.title)}</h1>${s.lede ? `<p class="lead">${rich(s.lede)}</p>` : ''}</header>${s.blocks.map((b) => render(b, ctx)).join('')}</article>`;
   ctx.maps.forEach((x) => dayMap(t, x));
-  window.scrollTo(0, 0);
-  if (ts.length) { markIn(el, ts); const m = $('mark', el); if (m) m.scrollIntoView({ block: 'center' }); }
+  const tabs = $('#tabs'), on = $('[aria-current]', tabs);
+  tabs.scrollLeft = on.offsetLeft - (tabs.clientWidth - on.offsetWidth) / 2;
+  window.scrollTo(0, stay ? tabs.previousElementSibling.offsetTop + tabs.previousElementSibling.offsetHeight : 0);
+  if (ts.length) { const el = $('#page'); markIn(el, ts); const m = $('mark', el); if (m) m.scrollIntoView({ block: 'center' }); }
 }
-document.addEventListener('keydown', (e) => {
-  if (!$('#deck') || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('input,select,textarea,.map')) return;
-  if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); S.turn(1); }
-  if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); S.turn(-1); }
-});
 
-/* ── 搜尋：命中直接連到那一頁 ── */
+/* ── 搜尋：命中直接連到那個分頁 ── */
 function search(q) {
   const ts = terms(q); if (!ts.length) { app.innerHTML = '<h1>搜尋</h1><p class="empty">在上面輸入地點、餐廳或任何關鍵字。</p>'; return; }
   const has = (x) => { const l = x.toLowerCase(); return ts.every((t) => l.includes(t)); };
   const res = S.trips.map((t) => {
-    const hits = slidesOf(t).map((s, i) => ({ n: i + 1, title: s.title, txt: [s.sec, s.title, plain(s.blocks), s.note].filter(Boolean).join(' ') })).filter((h) => has(h.txt));
+    const hits = slidesOf(t).map((s, i) => ({ n: i + 1, title: (s.tab ? s.tab + '：' : '') + s.title, txt: [s.tab, s.sub, s.title, plain(s.lede), plain(s.blocks)].filter(Boolean).join(' ') })).filter((h) => has(h.txt));
     const pts = (t.points || []).filter((p) => has(p.name + ' ' + (p.note || '')));
     const self = has([t.title, t.place, t.summary, dateText(t), REGION[t.region]].join(' '));
     return { t, hits, pts, self };
   }).filter((r) => r.hits.length || r.pts.length || r.self);
   const total = res.reduce((n, r) => n + r.hits.length, 0), np = res.reduce((n, r) => n + r.pts.length, 0);
-  app.innerHTML = `<h1>「${esc(q)}」：${res.length} 趟行程、${total} 頁簡報、${np} 個地點</h1><p class="muted small">用空格分開多個關鍵字，會找同時包含的內容。</p>
+  app.innerHTML = `<h1>「${esc(q)}」：${res.length} 趟行程、${total} 個分頁、${np} 個地點</h1><p class="muted small">用空格分開多個關鍵字，會找同時包含的內容。</p>
     ${res.map((r) => `<section class="res"><h2><a href="#/t/${esc(r.t.id)}/1">${hl(r.t.title, ts)}</a> <span class="muted small">${esc(dateText(r.t))}</span></h2>
       ${r.pts.length ? `<p class="chips">${r.pts.map((p) => `<a class="chip" href="${esc(gmap(p))}" target="_blank" rel="noopener">${hl(p.name, ts)}</a>`).join('')}</p>` : ''}
-      ${r.hits.map((h) => `<a class="hit" href="#/t/${esc(r.t.id)}/${h.n}?q=${encodeURIComponent(q)}"><b>${h.n}. ${hl(h.title, ts)}</b><span>${snippet(h.txt, ts)}</span></a>`).join('')}</section>`).join('') || '<p class="empty">找不到。試試少打幾個字，或換個說法。</p>'}`;
+      ${r.hits.map((h) => `<a class="hit" href="#/t/${esc(r.t.id)}/${h.n}?q=${encodeURIComponent(q)}"><b>${hl(h.title, ts)}</b><span>${snippet(h.txt, ts)}</span></a>`).join('')}</section>`).join('') || '<p class="empty">找不到。試試少打幾個字，或換個說法。</p>'}`;
 }
 
 /* ── 管理 ── */
@@ -248,15 +233,19 @@ function checkTrip(t) {
   if (!/^[a-z0-9-]{3,60}$/.test(t.id)) return 'id 只能用小寫英文、數字和連字號';
   if (!REGION[t.region]) return 'region 要是 domestic 或 overseas';
   if (!(t.end_date >= t.start_date)) return '結束日期早於開始日期';
-  if (!Array.isArray(t.deck.slides) || !t.deck.slides.length) return '沒有投影片';
+  if (!Array.isArray(t.deck.slides) || !t.deck.slides.length) return '沒有分頁內容';
   const types = new Set(HT.BLOCKS); let err = '';
-  const walk = (bs, n) => (bs || []).forEach((b) => { if (!types.has(b.type)) err = err || `第 ${n} 頁有不認得的區塊：${b.type}`; if (b.type === 'columns') b.cols.forEach((c) => walk(c, n)); });
-  t.deck.slides.forEach((s, i) => { if (!s.title || !Array.isArray(s.blocks)) err = err || `第 ${i + 1} 頁缺標題或內容`; walk(s.blocks, i + 1); });
+  const walk = (bs, n) => (bs || []).forEach((b) => { if (!types.has(b.type)) err = err || `第 ${n} 個分頁有不認得的區塊：${b.type}`; if (b.type === 'columns') b.cols.forEach((c) => walk(c, n)); });
+  t.deck.slides.forEach((s, i) => { if (!s.title || !Array.isArray(s.blocks)) err = err || `第 ${i + 1} 個分頁缺標題或內容`; walk(s.blocks, i + 1); });
   if ((t.points || []).some((p) => !p.name || !isFinite(p.lat) || !isFinite(p.lng) || !p.day)) err = err || '地點要有 name、lat、lng、day';
   return err;
 }
 const BLANK = { id: '2027-place', title: '行程名稱', place: '地名', region: 'domestic', overnight: false, status: 'plan', start_date: '2027-01-01', end_date: '2027-01-01', summary: '一句話結論', cover: 'generic', center: [22.63, 120.3], audience: 'owner', points: [{ day: 1, name: '地點', lat: 22.63, lng: 120.3, note: '' }], tracks: [],
-  deck: { slides: ['結論', '為什麼去', '行程總覽', '軌跡地圖', '吃住玩', '花費', '做對與踩雷', '下次怎麼做'].map((x) => ({ sec: x, title: x + '：寫成一句結論', min: 1.5, note: '', blocks: x === '軌跡地圖' ? [{ type: 'map' }] : [{ type: 'list', items: [{ tag: '待補', text: '內容' }] }] })) } };
+  deck: { slides: [
+    { tab: '總覽', title: '寫成一句結論', lede: '兩三句講完這趟', blocks: [{ type: 'kpis', items: [{ value: '1 天', label: '說明' }] }, { type: 'map' }] },
+    { tab: '行程', title: '寫成一句結論', blocks: [{ type: 'timeline', items: [{ a: 9, b: 10.5, k: 'move', label: '開車' }, { a: 10.5, b: 12, k: 'see', label: '景點' }] }, { type: 'schedule', items: [{ t: '09:00', k: 'move', title: '出發', text: '說明', go: '目的地' }] }] },
+    { tab: '餐廳', title: '寫成一句結論', blocks: [{ type: 'restos', items: [{ name: '餐廳', tag: '首選', kind: '類型', rating: '4.5', count: '100', price: '$200–400', area: '地區', gq: '餐廳名稱', tel: '', dishes: [['招牌菜', '說明', '$200']], facts: [['地址', '待補'], ['電話', '待補'], ['營業時間', '待補']], good: ['評論優點'], bad: ['要留意的事'] }] }] },
+    { tab: '準備', title: '寫成一句結論', blocks: [{ type: 'list', title: '要帶的東西', items: ['內容'] }] }] } };
 function download(name, obj) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
 async function admin() {
   app.innerHTML = `<h1>管理</h1>
